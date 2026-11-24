@@ -19,6 +19,7 @@ jobs:
           distribution: temurin
           java-version: '21'
           cache: maven
+      - run: test -s src/main/resources/schema.sql
       - run: mvn --batch-mode verify
   mysql-regression:
     runs-on: ubuntu-latest
@@ -48,4 +49,5 @@ jobs:
           distribution: temurin
           java-version: '21'
           cache: maven
+      - run: test -s src/main/resources/schema.sql
       - run: mvn --batch-mode verify

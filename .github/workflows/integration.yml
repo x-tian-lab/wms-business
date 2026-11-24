@@ -1,0 +1,47 @@
+name: Released stack integration
+"on":
+  release:
+    types: [published]
+permissions:
+  contents: read
+jobs:
+  compose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Download and verify deployment candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p .integration
+          gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --pattern wms-local-deployment.zip --dir .integration
+          python -m zipfile -e .integration/wms-local-deployment.zip .integration
+          cd .integration/wms-local-deployment
+          python verify_release.py
+          python init_env.py
+          docker compose config --quiet
+      - name: Build and start complete stack
+        working-directory: .integration/wms-local-deployment
+        run: docker compose --project-name wms-integration up --build -d --wait --wait-timeout 300
+      - name: Verify business and Agent through Nginx
+        working-directory: .integration/wms-local-deployment
+        run: python "$GITHUB_WORKSPACE/deployment/smoke.py"
+      - name: Restart and verify MySQL persistence
+        working-directory: .integration/wms-local-deployment
+        run: |
+          docker compose --project-name wms-integration restart
+          docker compose --project-name wms-integration up -d --wait --wait-timeout 180
+          python "$GITHUB_WORKSPACE/deployment/smoke.py" --check-only
+      - name: Remove isolated test resources
+        if: always()
+        shell: bash
+        run: |
+          if [ -f .integration/wms-local-deployment/compose.yaml ]; then
+            cd .integration/wms-local-deployment
+            docker compose --project-name wms-integration down --volumes --remove-orphans
+          fi

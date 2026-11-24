@@ -1,0 +1,28 @@
+name: Container self-check
+"on": [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  build-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Build runtime image
+        run: docker build --pull -t wms-container-check .
+      - name: Verify runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          export JWT_SECRET="$(openssl rand -hex 32)"
+          export ADMIN_PASSWORD="$(openssl rand -hex 20)"
+          trap 'docker rm -f wms-business-check >/dev/null 2>&1 || true' EXIT
+          docker run -d --name wms-business-check -e JWT_SECRET -e ADMIN_PASSWORD -p 127.0.0.1:18080:8080 wms-container-check
+          for attempt in $(seq 1 60); do
+            if curl --fail --silent http://127.0.0.1:18080/api/health; then exit 0; fi
+            sleep 1
+          done
+          docker logs wms-business-check
+          exit 1

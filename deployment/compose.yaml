@@ -1,0 +1,75 @@
+services:
+  mysql:
+    image: mysql:8.4
+    environment:
+      MYSQL_DATABASE: wms
+      MYSQL_USER: wms
+      MYSQL_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?Set MYSQL_ROOT_PASSWORD}
+    volumes: [mysql-data:/var/lib/mysql]
+    healthcheck:
+      test: [CMD-SHELL, 'MYSQL_PWD="$$MYSQL_PASSWORD" mysql -u wms -e "SELECT 1" wms']
+      interval: 10s
+      timeout: 5s
+      retries: 20
+      start_period: 30s
+  business:
+    build: ..
+    environment:
+      DB_URL: jdbc:mysql://mysql:3306/wms?useUnicode=true&characterEncoding=UTF-8&serverTimezone=UTC
+      DB_USER: wms
+      DB_PASSWORD: ${DB_PASSWORD}
+      JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?Set ADMIN_PASSWORD}
+      BIND_ADDRESS: 0.0.0.0
+    depends_on:
+      mysql: {condition: service_healthy}
+    restart: unless-stopped
+    healthcheck:
+      test: [CMD, curl, --fail, --silent, http://127.0.0.1:8080/api/health]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+  agent:
+    build: ../../wms-agent
+    environment:
+      BUSINESS_URL: http://business:8080
+      AGENT_DB_HOST: mysql
+      AGENT_DB_PORT: '3306'
+      AGENT_DB_NAME: wms
+      AGENT_DB_USER: wms
+      AGENT_DB_PASSWORD: ${DB_PASSWORD}
+      LLM_MODE: ${LLM_MODE:-offline}
+      LLM_BASE_URL: ${LLM_BASE_URL:-https://api.deepseek.com}
+      LLM_MODEL: ${LLM_MODEL:-deepseek-chat}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_ROUTING: ${LLM_ROUTING:-hybrid}
+      LLM_MAX_CALLS_PER_REQUEST: ${LLM_MAX_CALLS_PER_REQUEST:-8}
+      LLM_INPUT_PRICE_PER_MILLION: ${LLM_INPUT_PRICE_PER_MILLION:-}
+      LLM_OUTPUT_PRICE_PER_MILLION: ${LLM_OUTPUT_PRICE_PER_MILLION:-}
+      LLM_PRICE_CURRENCY: ${LLM_PRICE_CURRENCY:-}
+    depends_on:
+      mysql: {condition: service_healthy}
+      business: {condition: service_healthy}
+    restart: unless-stopped
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/agent/health',timeout=5)"]
+      interval: 15s
+      timeout: 7s
+      retries: 10
+      start_period: 20s
+  web:
+    build: ../../wms-web
+    ports: ["127.0.0.1:8090:80"]
+    depends_on:
+      business: {condition: service_healthy}
+      agent: {condition: service_healthy}
+    restart: unless-stopped
+    healthcheck:
+      test: [CMD, wget, -q, -O, /dev/null, http://127.0.0.1/healthz]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+volumes:
+  mysql-data:

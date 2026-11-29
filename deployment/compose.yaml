@@ -1,12 +1,20 @@
 services:
   mysql:
     image: mysql:8.4
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
     environment:
       MYSQL_DATABASE: wms
       MYSQL_USER: wms
       MYSQL_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD}
       MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?Set MYSQL_ROOT_PASSWORD}
-    volumes: [mysql-data:/var/lib/mysql]
+      AGENT_DB_NAME: wms_agent
+      AGENT_DB_USER: wms_agent
+      AGENT_DB_PASSWORD: ${AGENT_DB_PASSWORD:?Set AGENT_DB_PASSWORD}
+    volumes:
+      - mysql-data:/var/lib/mysql
+      - ./mysql-init:/docker-entrypoint-initdb.d:ro
     healthcheck:
       test: [CMD-SHELL, 'MYSQL_PWD="$$MYSQL_PASSWORD" mysql -u wms -e "SELECT 1" wms']
       interval: 10s
@@ -15,6 +23,10 @@ services:
       start_period: 30s
   business:
     build: ..
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     environment:
       DB_URL: jdbc:mysql://mysql:3306/wms?useUnicode=true&characterEncoding=UTF-8&serverTimezone=UTC
       DB_USER: wms
@@ -33,13 +45,17 @@ services:
       start_period: 30s
   agent:
     build: ../../wms-agent
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     environment:
       BUSINESS_URL: http://business:8080
       AGENT_DB_HOST: mysql
       AGENT_DB_PORT: '3306'
-      AGENT_DB_NAME: wms
-      AGENT_DB_USER: wms
-      AGENT_DB_PASSWORD: ${DB_PASSWORD}
+      AGENT_DB_NAME: wms_agent
+      AGENT_DB_USER: wms_agent
+      AGENT_DB_PASSWORD: ${AGENT_DB_PASSWORD:?Set AGENT_DB_PASSWORD}
       LLM_MODE: ${LLM_MODE:-offline}
       LLM_BASE_URL: ${LLM_BASE_URL:-https://api.deepseek.com}
       LLM_MODEL: ${LLM_MODEL:-deepseek-chat}
@@ -61,13 +77,17 @@ services:
       start_period: 20s
   web:
     build: ../../wms-web
-    ports: ["127.0.0.1:8090:80"]
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    ports: ["127.0.0.1:8090:8080"]
     depends_on:
       business: {condition: service_healthy}
       agent: {condition: service_healthy}
     restart: unless-stopped
     healthcheck:
-      test: [CMD, wget, -q, -O, /dev/null, http://127.0.0.1/healthz]
+      test: [CMD, wget, -q, -O, /dev/null, http://127.0.0.1:8080/healthz]
       interval: 15s
       timeout: 5s
       retries: 5

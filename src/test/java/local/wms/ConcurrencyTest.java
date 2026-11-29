@@ -63,4 +63,29 @@ class ConcurrencyTest {
         assertEquals(0,new BigDecimal("200").compareTo(db.queryForObject("SELECT SUM(quantity) FROM inventory",BigDecimal.class)));
         assertEquals(2L,db.queryForObject("SELECT COUNT(*) FROM stock_event",Long.class));
     }
+    @Test void mixedCaseBatchSharesLocksAndOutboundAvailability() throws Exception {
+        w.approve(submitted(new Warehouse.Draft("INBOUND","",List.of(new Warehouse.Line(product,a,null,"B1",BigDecimal.valueOf(100),BigDecimal.ONE,null,null)))),1);
+        assertThrows(ResponseStatusException.class,()->w.create(new Warehouse.Draft("OUTBOUND","",List.of(
+            new Warehouse.Line(product,a,null,"B1",BigDecimal.valueOf(60),BigDecimal.ONE,null,null),
+            new Warehouse.Line(product,a,null,"b1",BigDecimal.valueOf(60),BigDecimal.ONE,null,null)
+        )),1));
+        w.approve(submitted(new Warehouse.Draft("INBOUND","",List.of(new Warehouse.Line(product,b,null,"b1",BigDecimal.valueOf(100),BigDecimal.ONE,null,null)))),1);
+        long x=submitted(new Warehouse.Draft("MOVE","",List.of(new Warehouse.Line(product,a,b,"B1",BigDecimal.valueOf(10),BigDecimal.ONE,null,null))));
+        long y=submitted(new Warehouse.Draft("MOVE","",List.of(new Warehouse.Line(product,b,a,"b1",BigDecimal.valueOf(20),BigDecimal.ONE,null,null))));
+        try(var pool=Executors.newFixedThreadPool(2)){
+            var gate=new CountDownLatch(1);
+            var f=pool.submit(()->{gate.await();w.approve(x,1);return true;});
+            var g=pool.submit(()->{gate.await();w.approve(y,1);return true;});
+            gate.countDown();
+            assertTrue(f.get(15,TimeUnit.SECONDS));
+            assertTrue(g.get(15,TimeUnit.SECONDS));
+        }
+        assertEquals(0,new BigDecimal("110").compareTo(db.queryForObject("SELECT quantity FROM inventory WHERE location_id=? AND batch='B1'",BigDecimal.class,a)));
+    }
+    @Test void deleteDraftClearsIdempotencyRecordForFreshRetry() {
+        long first=requests.create(draft(a,10),1,"delete-retry-key");
+        w.deleteDraft(first);
+        long second=requests.create(draft(a,10),1,"delete-retry-key");
+        assertNotEquals(first,second);
+    }
 }

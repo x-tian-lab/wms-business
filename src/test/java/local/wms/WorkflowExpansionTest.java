@@ -28,8 +28,8 @@ class WorkflowExpansionTest {
     @BeforeEach void reset() {
         for(String t:List.of("stock_event","document_line","warehouse_document","inventory","master_record","revoked_token")) db.update("DELETE FROM "+t);
         db.update("DELETE FROM app_user WHERE username<>'admin'");
-        db.update("DELETE FROM role_permission WHERE role_code IN ('CUSTOM','NO_AGENT')");
-        db.update("DELETE FROM app_role WHERE code IN ('CUSTOM','NO_AGENT')");
+        db.update("DELETE FROM role_permission WHERE role_code IN ('CUSTOM','NO_AGENT','DELEGATE_ROLE','DELEGATE_USER','SUB_INV','DASH_ONLY')");
+        db.update("DELETE FROM app_role WHERE code IN ('CUSTOM','NO_AGENT','DELEGATE_ROLE','DELEGATE_USER','SUB_INV','DASH_ONLY')");
         wh=master("warehouse","W",null);long zone=master("zone","Z",wh);loc=master("location","L",zone);
         otherWarehouse=master("warehouse","W2",null);long otherZone=master("zone","Z2",otherWarehouse);otherLocation=master("location","L2",otherZone);
         product=master("product","P",null);supplier=master("supplier","S",null);customer=master("customer","C",null);
@@ -96,5 +96,82 @@ class WorkflowExpansionTest {
         mvc.perform(get("/api/dashboard").header("Authorization","Bearer "+admin()).param("days","7"))
             .andExpect(status().isOk()).andExpect(jsonPath("$.inventoryRows").value(1)).andExpect(jsonPath("$.trend[0].inbound").value(10)).andExpect(jsonPath("$.trend[0].day").exists());
         mvc.perform(get("/api/dashboard").header("Authorization","Bearer "+admin()).param("days","8")).andExpect(status().isBadRequest());
+    }
+
+    @Test void delegatedRoleAndUserManagersCannotEscalateOrBypassCase() throws Exception {
+        permissions.saveRole(new Permissions.Role("DELEGATE_ROLE","委派角色管",true,Set.of("roles.manage","inventory.read")),true);
+        auth.addUser("rm","rm-password-123","DELEGATE_ROLE");
+        String rmToken=auth.login("rm","rm-password-123").get("token").toString();
+
+        mvc.perform(put("/api/roles/DELEGATE_ROLE").header("Authorization","Bearer "+rmToken).contentType("application/json")
+            .content(json.writeValueAsString(new Permissions.Role("DELEGATE_ROLE","提权",true,new HashSet<>(Permissions.CATALOG))))).andExpect(status().isForbidden());
+        mvc.perform(post("/api/roles").header("Authorization","Bearer "+rmToken).contentType("application/json")
+            .content(json.writeValueAsString(new Permissions.Role("SUB_INV","越权角色",true,Set.of("documents.approve"))))).andExpect(status().isForbidden());
+        mvc.perform(delete("/api/roles/operator").header("Authorization","Bearer "+rmToken)).andExpect(status().isBadRequest());
+        mvc.perform(post("/api/roles").header("Authorization","Bearer "+rmToken).contentType("application/json")
+            .content(json.writeValueAsString(new Permissions.Role("SUB_INV","子集角色",true,Set.of("inventory.read"))))).andExpect(status().isOk());
+
+        permissions.saveRole(new Permissions.Role("DELEGATE_USER","委派用户管",true,Set.of("users.manage","inventory.read")),true);
+        auth.addUser("um","um-password-123","DELEGATE_USER");
+        String umToken=auth.login("um","um-password-123").get("token").toString();
+        long umId=db.queryForObject("SELECT id FROM app_user WHERE username='um'",Long.class);
+        long adminId=db.queryForObject("SELECT id FROM app_user WHERE username='admin'",Long.class);
+
+        mvc.perform(post("/api/users").header("Authorization","Bearer "+umToken).contentType("application/json")
+            .content("{\"username\":\"evil1\",\"password\":\"evil-password-123\",\"role\":\"admin\"}")).andExpect(status().isBadRequest());
+        mvc.perform(post("/api/users").header("Authorization","Bearer "+umToken).contentType("application/json")
+            .content("{\"username\":\"evil2\",\"password\":\"evil-password-123\",\"role\":\"ADMIN\"}")).andExpect(status().isForbidden());
+        mvc.perform(post("/api/users").header("Authorization","Bearer "+umToken).contentType("application/json")
+            .content("{\"username\":\"evil3\",\"password\":\"evil-password-123\",\"role\":\"AUDITOR\"}")).andExpect(status().isForbidden());
+        mvc.perform(put("/api/users/"+umId+"/role").header("Authorization","Bearer "+umToken).contentType("application/json")
+            .content("{\"role\":\"SUB_INV\"}")).andExpect(status().isForbidden());
+        mvc.perform(put("/api/users/"+adminId+"/role").header("Authorization","Bearer "+umToken).contentType("application/json")
+            .content("{\"role\":\"SUB_INV\"}")).andExpect(status().isForbidden());
+        mvc.perform(post("/api/users").header("Authorization","Bearer "+umToken).contentType("application/json")
+            .content("{\"username\":\"okuser\",\"password\":\"good-password-123\",\"role\":\"SUB_INV\"}")).andExpect(status().isOk());
+    }
+
+    @Test void countExpiryDuplicatesMoveAndNullPropsAreHandledSafely() throws Exception {
+        LocalDate prod=LocalDate.of(2026,1,1), exp1=LocalDate.of(2027,1,1), exp2=LocalDate.of(2028,1,1);
+        long countId=w.create(new Warehouse.Draft("COUNT","盘点",List.of(new Warehouse.Line(product,loc,null,"b1",new BigDecimal("10"),BigDecimal.ONE,prod,exp1))),1);
+        w.submit(countId); w.approve(countId,1);
+        assertEquals(exp1,db.queryForObject("SELECT expiry_date FROM inventory WHERE product_id=? AND location_id=? AND batch='B1'",java.sql.Date.class,product,loc).toLocalDate());
+
+        // Duplicate COUNT lines and non-MOVE targetLocationId are rejected.
+        assertThrows(Exception.class,()->w.create(new Warehouse.Draft("COUNT","重复",List.of(
+            new Warehouse.Line(product,loc,null,"B1",BigDecimal.ONE,BigDecimal.ONE,null,null),
+            new Warehouse.Line(product,loc,null,"b1",BigDecimal.TEN,BigDecimal.ONE,null,null)
+        )),1));
+        assertThrows(Exception.class,()->w.create(new Warehouse.Draft("INBOUND","非法目标",List.of(
+            new Warehouse.Line(product,loc,otherLocation,"B1",BigDecimal.ONE,BigDecimal.ONE,null,null)
+        )),1));
+
+        // MOVE without source inventory returns 400 (not 404).
+        long badMove=w.create(new Warehouse.Draft("MOVE","缺货移库",List.of(
+            new Warehouse.Line(product,loc,otherLocation,"MISSING",BigDecimal.ONE,BigDecimal.ONE,null,null)
+        )),1);
+        w.submit(badMove);
+        var moveErr=assertThrows(org.springframework.web.server.ResponseStatusException.class,()->w.approve(badMove,1));
+        assertEquals(400,moveErr.getStatusCode().value());
+
+        // Zeroing stock allows updating expiry on next inbound.
+        long outId=w.create(new Warehouse.Draft("OUTBOUND","清仓",List.of(new Warehouse.Line(product,loc,null,"B1",new BigDecimal("10"),BigDecimal.ONE,null,null))),1);
+        w.submit(outId); w.approve(outId,1);
+        long inNew=w.create(new Warehouse.Draft("INBOUND","新批次效期",List.of(new Warehouse.Line(product,loc,null,"B1",new BigDecimal("5"),BigDecimal.ONE,prod,exp2))),1);
+        w.submit(inNew); w.approve(inNew,1);
+        assertEquals(exp2,db.queryForObject("SELECT expiry_date FROM inventory WHERE product_id=? AND location_id=? AND batch='B1'",java.sql.Date.class,product,loc).toLocalDate());
+
+        // Null product thresholds do not NPE, dashboard trims alerts without alerts.read, masters checks page bound.
+        Map<String,Object> nullProps=new HashMap<>(); nullProps.put("minStock",null); nullProps.put("maxStock",null); nullProps.put("expiryWarningDays",null);
+        w.saveMaster("product",null,new Warehouse.Master("P-NULL","空属性商品",null,nullProps));
+        assertNotNull(w.alerts());
+
+        permissions.saveRole(new Permissions.Role("DASH_ONLY","仅看板",true,Set.of("dashboard.read")),true);
+        auth.addUser("dash","dash-password-123","DASH_ONLY");
+        String dashToken=auth.login("dash","dash-password-123").get("token").toString();
+        mvc.perform(get("/api/dashboard").header("Authorization","Bearer "+dashToken).param("days","7"))
+            .andExpect(status().isOk()).andExpect(jsonPath("$.alerts.length()").value(0)).andExpect(jsonPath("$.inventoryRows").value(0));
+        mvc.perform(get("/api/masters/product").header("Authorization","Bearer "+admin()).param("page","1000001"))
+            .andExpect(status().isBadRequest());
     }
 }
